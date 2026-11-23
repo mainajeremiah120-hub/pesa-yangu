@@ -1788,6 +1788,7 @@ export default function App() {
     termMonths:     l.term_months ? parseInt(l.term_months) : null,
     monthlyPayment: parseFloat(l.monthly_payment_kes||0),
     nextDue:        (l.next_due_date||"").slice(0,10)||null,
+    loanDate:       (l.loan_date||l.created_at||"").slice(0,10),
     categoryId:     l.category_id || null,
     repayments:     (l.repayments||[]).map(r=>({
       ...r,
@@ -1809,6 +1810,7 @@ export default function App() {
     remaining:  parseFloat(l.remaining_kes||0),
     termMonths: l.term_months ? parseInt(l.term_months) : null,
     dueDate:    (l.due_date||"").slice(0,10)||null,
+    loanDate:   (l.loan_date||l.created_at||"").slice(0,10),
     wallet:     l.wallet_id,
     repayments: (l.repayments||[]).map(r=>({
       ...r,
@@ -2224,8 +2226,8 @@ export default function App() {
   const blankExpCat= { id:null, name:"", icon:"🏷️", color:C.blue, budget:"", watch:false, parentId:null, allocationType:"fixed", percentOfParent:"", spendKind:null, linkedWalletId:null, kind:"spending", windfallPercent:"", goalTarget:"", goalDeadline:"" };
   const blankIncCat= { name:"", icon:"💵", color:C.teal, budget:"" };
   const blankBudget= { catId:"", catType:"expense", amount:"", everyMonth:true };
-  const blankLoan    = { name:"", lender:"", principal:"", currentBalance:"", rate:"", interestType:"compound", termMonths:"", monthlyPayment:"", nextDue:"", currency:"KES", categoryId:"" };
-  const blankLoanGiven = { borrowerName:"", borrowerPhone:"", borrowerIdNumber:"", wallet:"", principal:"", rate:"", interestType:"simple", termMonths:"", dueDate:"", currency:"KES", note:"" };
+  const blankLoan    = { name:"", lender:"", principal:"", currentBalance:"", rate:"", interestType:"compound", termMonths:"", monthlyPayment:"", nextDue:"", currency:"KES", categoryId:"", loanDate:todayStr() };
+  const blankLoanGiven = { borrowerName:"", borrowerPhone:"", borrowerIdNumber:"", wallet:"", principal:"", rate:"", interestType:"simple", termMonths:"", dueDate:"", currency:"KES", note:"", loanDate:todayStr() };
   const blankRepayGiven = { loanId:"", wallet:"", total:"", principal:"", interest:"", date:todayStr(), note:"" };
   const blankPolicy  = { name:"", provider:"", policyType:"life", policyNumber:"", premiumAmount:"", premiumFreq:"monthly", startDate:"", endDate:"", sumAssured:"", surrenderValue:"", amountPaid:"", beneficiary:"", walletId:"", currency:"KES", notes:"", categoryId:"" };
   const blankRepay = { loanId:"", wallet:"", total:"", principal:"", interest:"", date:todayStr(), note:"", files:[] };
@@ -2616,6 +2618,7 @@ export default function App() {
         monthly_payment_kes: toKES(parseFloat(fLoan.monthlyPayment)||0, fLoan.currency, currencies),
         next_due_date: fLoan.nextDue||undefined,
         category_id: fLoan.categoryId||undefined,
+        loan_date: fLoan.loanDate||undefined,
       });
       setLoans(p=>[...p, normaliseLoan(loan)]);
       setFLoan(blankLoan); closeM("loan");
@@ -2685,6 +2688,7 @@ export default function App() {
         term_months:   fLoanGiven.termMonths ? parseInt(fLoanGiven.termMonths) : undefined,
         due_date:      fLoanGiven.dueDate||undefined,
         note:          fLoanGiven.note||undefined,
+        loan_date:     fLoanGiven.loanDate||undefined,
       });
       setLoansGiven(p=>[...p, normaliseLoanGiven(loan)]);
       setWallets(p=>p.map(w=>w.id===fLoanGiven.wallet?{...w,balance:parseFloat(w.balance)-parseFloat(transaction.amount_kes||0)}:w));
@@ -3009,6 +3013,7 @@ export default function App() {
       nextDue:        l.nextDue || l.next_due_date || "",
       currency:       l.currency || "KES",
       categoryId:     l.categoryId || l.category_id || "",
+      loanDate:       l.loanDate || (l.loan_date||l.created_at||"").slice(0,10) || todayStr(),
     });
     openM("loan");
   };
@@ -3043,6 +3048,7 @@ export default function App() {
       dueDate:      l.dueDate || l.due_date || "",
       currency:     l.currency || "KES",
       note:         l.note || "",
+      loanDate:     l.loanDate || (l.loan_date||l.created_at||"").slice(0,10) || todayStr(),
     });
     openM("loanGiven");
   };
@@ -3078,6 +3084,7 @@ export default function App() {
         payload.term_months = fLoanGiven.termMonths ? parseInt(fLoanGiven.termMonths) : null;
         payload.due_date = fLoanGiven.dueDate || null;
         payload.note = fLoanGiven.note || null;
+        if (fLoanGiven.loanDate) payload.loan_date = fLoanGiven.loanDate;
         const { loan } = await loansGivenApi.update(editLoanGiven.id, payload);
         setLoansGiven(p => p.map(l => l.id === editLoanGiven.id ? { ...normaliseLoanGiven(loan), repayments: editLoanGiven.repayments } : l));
         setEditLoanGiven(null); setFLoanGiven(blankLoanGiven); closeM("loanGiven");
@@ -3320,6 +3327,7 @@ export default function App() {
         if (fLoan.monthlyPayment) payload.monthly_payment_kes = toKES(parseFloat(fLoan.monthlyPayment), fLoan.currency, currencies);
         if (fLoan.nextDue)        payload.next_due_date       = fLoan.nextDue;
         payload.category_id = fLoan.categoryId || null;
+        if (fLoan.loanDate)       payload.loan_date           = fLoan.loanDate;
         const { loan } = await loansApi.update(editLoan.id, payload);
         setLoans(p => p.map(l => l.id === editLoan.id ? { ...normaliseLoan(loan), repayments: editLoan.repayments } : l));
         setEditLoan(null); setFLoan(blankLoan); closeM("loan");
@@ -5556,7 +5564,7 @@ export default function App() {
                 const accent = settled?C.teal:C.coral;
                 return<Card key={l.id} style={{borderLeft:`3px solid ${accent}`}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
-                    <div><div style={{fontWeight:700,fontSize:15,display:"flex",alignItems:"center",gap:6}}>{l.name}{settled&&<Badge color={C.teal}>✅ Cleared</Badge>}</div><div style={{color:C.textMuted,fontSize:11}}>{l.lender} · {l.rate||l.interest_rate}% p.a. · {l.currency}</div></div>
+                    <div><div style={{fontWeight:700,fontSize:15,display:"flex",alignItems:"center",gap:6}}>{l.name}{settled&&<Badge color={C.teal}>✅ Cleared</Badge>}</div><div style={{color:C.textMuted,fontSize:11}}>{l.lender} · {l.rate||l.interest_rate}% p.a. · {l.currency}{l.loanDate?` · Taken ${fmtDate(l.loanDate)}`:""}</div></div>
                     <div style={{textAlign:"right"}}>
                       <div style={{fontFamily:"'DM Serif Display',serif",fontSize:22,color:accent}}>{disp(l.remaining)}</div>
                       <div style={{color:C.textMuted,fontSize:10}}>remaining</div>
@@ -5641,7 +5649,7 @@ export default function App() {
                 const accent = settled?C.teal:C.gold;
                 return<Card key={l.id} style={{borderLeft:`3px solid ${accent}`}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
-                    <div><div style={{fontWeight:700,fontSize:15,display:"flex",alignItems:"center",gap:6}}>{l.borrower_name}{settled&&<Badge color={C.teal}>✅ Fully repaid</Badge>}</div><div style={{color:C.textMuted,fontSize:11}}>from {w?.name||"—"}{l.interest_rate>0?` · ${l.interest_rate}% p.a. (${l.interest_type==="compound"?"compound":"simple"})`:""} · {l.currency}</div>{(l.borrower_phone||l.borrower_id_number)&&<div style={{color:C.textFaint,fontSize:10,marginTop:2}}>{l.borrower_phone}{l.borrower_phone&&l.borrower_id_number?" · ":""}{l.borrower_id_number}</div>}</div>
+                    <div><div style={{fontWeight:700,fontSize:15,display:"flex",alignItems:"center",gap:6}}>{l.borrower_name}{settled&&<Badge color={C.teal}>✅ Fully repaid</Badge>}</div><div style={{color:C.textMuted,fontSize:11}}>from {w?.name||"—"}{l.interest_rate>0?` · ${l.interest_rate}% p.a. (${l.interest_type==="compound"?"compound":"simple"})`:""} · {l.currency}{l.loanDate?` · Given ${fmtDate(l.loanDate)}`:""}</div>{(l.borrower_phone||l.borrower_id_number)&&<div style={{color:C.textFaint,fontSize:10,marginTop:2}}>{l.borrower_phone}{l.borrower_phone&&l.borrower_id_number?" · ":""}{l.borrower_id_number}</div>}</div>
                     <div style={{textAlign:"right"}}>
                       <div style={{fontFamily:"'DM Serif Display',serif",fontSize:22,color:accent}}>{disp(l.remaining)}</div>
                       <div style={{color:C.textMuted,fontSize:10}}>still owed to you</div>
@@ -6422,7 +6430,10 @@ export default function App() {
       <Modal open={isOpen("loan")} onClose={()=>{closeM("loan");setEditLoan(null);}} title={editLoan?"✏️ Edit Loan":"🏦 Add Loan"}>
         <Field label="Loan Name" value={fLoan.name}   onChange={v=>setFLoan({...fLoan,name:v})}   placeholder="e.g. KCB Personal Loan"/>
         <Field label="Lender"    value={fLoan.lender} onChange={v=>setFLoan({...fLoan,lender:v})} placeholder="e.g. KCB Bank"/>
-        <Field label="Currency"  value={fLoan.currency} onChange={v=>setFLoan({...fLoan,currency:v})} options={currencies.map(c=>({value:c.code,label:`${c.code} – ${c.name}`}))}/>
+        <div className="grid-2">
+          <Field label="Date Taken" type="date" value={fLoan.loanDate} onChange={v=>setFLoan({...fLoan,loanDate:v})}/>
+          <Field label="Currency"  value={fLoan.currency} onChange={v=>setFLoan({...fLoan,currency:v})} options={currencies.map(c=>({value:c.code,label:`${c.code} – ${c.name}`}))}/>
+        </div>
         <Field label="Expense Category" value={fLoan.categoryId} onChange={v=>setFLoan({...fLoan,categoryId:v})} options={[{value:"",label:"None — use the generic 'Loan Repayment' category"},...expenseCategoryOptions(fLoan.categoryId).map(c=>({value:c.id,label:`${c.icon} ${c.name}`}))]} note="Every repayment on this loan files under this category instead of a generic bucket shared by all loans."/>
         <div className="grid-2">
           <Field label={`Principal (${fLoan.currency})`} type="number" value={fLoan.principal} onChange={v=>setFLoan({...fLoan,principal:v,currentBalance:v})} placeholder="e.g. 500000"/>
@@ -6504,7 +6515,10 @@ export default function App() {
           <WalletPicker label="Pay From Account" value={fLoanGiven.wallet} onChange={v=>setFLoanGiven({...fLoanGiven,wallet:v})} wallets={wallets} currencies={currencies}/>
           <div style={{color:C.textFaint,fontSize:11,marginTop:-8,marginBottom:12}}>Money leaves this account now — it's a transfer, not an expense, so it won't touch your budgets.</div>
         </>}
-        <Field label="Currency" value={fLoanGiven.currency} onChange={v=>setFLoanGiven({...fLoanGiven,currency:v})} options={currencies.map(c=>({value:c.code,label:`${c.code} – ${c.name}`}))}/>
+        <div className="grid-2">
+          <Field label="Date Given" type="date" value={fLoanGiven.loanDate} onChange={v=>setFLoanGiven({...fLoanGiven,loanDate:v})}/>
+          <Field label="Currency" value={fLoanGiven.currency} onChange={v=>setFLoanGiven({...fLoanGiven,currency:v})} options={currencies.map(c=>({value:c.code,label:`${c.code} – ${c.name}`}))}/>
+        </div>
         <div className="grid-2">
           {editLoanGiven
             ? <div style={{marginBottom:12}}>

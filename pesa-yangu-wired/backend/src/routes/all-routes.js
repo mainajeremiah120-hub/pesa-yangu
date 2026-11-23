@@ -825,7 +825,7 @@ loanRouter.post("/", async (req,res,next)=>{
       interest_type:z.enum(["simple","compound"]).default("compound"),
       term_months:z.number().int().min(1).max(600).optional(),
       monthly_payment_kes:z.number().min(0).max(1e12).default(0), next_due_date:z.string().max(20).optional(), note:z.string().max(500).optional(),
-      category_id:z.string().uuid().optional(),
+      category_id:z.string().uuid().optional(), loan_date:z.string().max(20).optional(),
     }).parse(req.body);
     // Simple interest: fix total = principal × (1 + rate/100) at creation time
     const defaultRemaining = d.interest_type === "simple"
@@ -834,8 +834,8 @@ loanRouter.post("/", async (req,res,next)=>{
     const remaining_kes = d.remaining_kes ?? defaultRemaining;
     const categoryId = await resolveExpenseCategoryLink(req.dataOwnerId, d.category_id);
     const {rows}=await query(
-      "INSERT INTO loans (user_id,name,lender,currency,principal_kes,remaining_kes,interest_rate,interest_type,term_months,monthly_payment_kes,next_due_date,note,category_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *",
-      [req.dataOwnerId,d.name,d.lender||null,d.currency,d.principal_kes,remaining_kes,d.interest_rate,d.interest_type,d.term_months||null,d.monthly_payment_kes,d.next_due_date||null,d.note||null,categoryId]);
+      "INSERT INTO loans (user_id,name,lender,currency,principal_kes,remaining_kes,interest_rate,interest_type,term_months,monthly_payment_kes,next_due_date,note,category_id,loan_date) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14,CURRENT_DATE)) RETURNING *",
+      [req.dataOwnerId,d.name,d.lender||null,d.currency,d.principal_kes,remaining_kes,d.interest_rate,d.interest_type,d.term_months||null,d.monthly_payment_kes,d.next_due_date||null,d.note||null,categoryId,d.loan_date||null]);
     res.status(201).json({loan:{...rows[0],repayments:[]}});
   } catch(e){if(e instanceof z.ZodError) return res.status(400).json({error:e.errors[0].message}); next(e);}
 });
@@ -930,8 +930,9 @@ loanRouter.patch("/:id", async (req,res,next)=>{
       next_due_date:       z.string().max(20).nullable().optional(),
       note:                z.string().max(500).nullable().optional(),
       category_id:         z.string().uuid().nullable().optional(),
+      loan_date:           z.string().max(20).optional(),
     }).parse(req.body);
-    const allowed=["name","lender","currency","principal_kes","remaining_kes","interest_rate","interest_type","term_months","monthly_payment_kes","next_due_date","note","category_id"];
+    const allowed=["name","lender","currency","principal_kes","remaining_kes","interest_rate","interest_type","term_months","monthly_payment_kes","next_due_date","note","category_id","loan_date"];
     const updates=Object.fromEntries(Object.entries(d).filter(([k,v])=>v!==undefined&&allowed.includes(k)));
     if(!Object.keys(updates).length) return res.status(400).json({error:"No valid fields"});
     if (updates.category_id) updates.category_id = await resolveExpenseCategoryLink(req.dataOwnerId, updates.category_id);
@@ -1094,6 +1095,7 @@ loanGivenRouter.post("/", async (req,res,next)=>{
       interest_type:z.enum(["simple","compound"]).default("simple"),
       term_months:z.number().int().min(1).max(600).optional(),
       due_date:z.string().max(20).optional(), note:z.string().max(500).optional(),
+      loan_date:z.string().max(20).optional(),
     }).parse(req.body);
 
     // Same rule as the borrowed-loan's simple-interest creation: bake the
@@ -1104,6 +1106,7 @@ loanGivenRouter.post("/", async (req,res,next)=>{
     const remaining_kes = d.interest_type === "simple"
       ? d.principal_kes * (1 + d.interest_rate / 100)
       : d.principal_kes;
+    const loanDate = d.loan_date || new Date().toISOString().slice(0,10);
 
     const result = await withTransaction(async(client)=>{
       const {rows:wr}=await client.query("SELECT balance FROM wallets WHERE id=$1 AND user_id=$2 FOR UPDATE",[d.wallet_id,req.dataOwnerId]);
@@ -1112,14 +1115,16 @@ loanGivenRouter.post("/", async (req,res,next)=>{
       await client.query("UPDATE wallets SET balance=balance-$1 WHERE id=$2",[d.principal_kes,d.wallet_id]);
 
       const {rows}=await client.query(
-        "INSERT INTO loans_given (user_id,wallet_id,borrower_name,borrower_phone,borrower_id_number,currency,principal_kes,remaining_kes,interest_rate,interest_type,term_months,due_date,note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *",
-        [req.dataOwnerId,d.wallet_id,d.borrower_name,d.borrower_phone||null,d.borrower_id_number||null,d.currency,d.principal_kes,remaining_kes,d.interest_rate,d.interest_type,d.term_months||null,d.due_date||null,d.note||null]
+        "INSERT INTO loans_given (user_id,wallet_id,borrower_name,borrower_phone,borrower_id_number,currency,principal_kes,remaining_kes,interest_rate,interest_type,term_months,due_date,note,loan_date) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *",
+        [req.dataOwnerId,d.wallet_id,d.borrower_name,d.borrower_phone||null,d.borrower_id_number||null,d.currency,d.principal_kes,remaining_kes,d.interest_rate,d.interest_type,d.term_months||null,d.due_date||null,d.note||null,loanDate]
       );
       const loan=rows[0];
 
+      // Backdating the loan should backdate the disbursement transaction
+      // with it, so the two stay consistent in the records/export views.
       const {rows:txRows}=await client.query(
         "INSERT INTO transactions (user_id,wallet_id,type,amount_kes,merchant,note,tx_date,loan_given_id) VALUES ($1,$2,'transfer_out',$3,$4,$5,$6,$7) RETURNING *",
-        [req.dataOwnerId,d.wallet_id,d.principal_kes,d.borrower_name,d.note||`Loan given to ${d.borrower_name}`,new Date(),loan.id]
+        [req.dataOwnerId,d.wallet_id,d.principal_kes,d.borrower_name,d.note||`Loan given to ${d.borrower_name}`,loanDate,loan.id]
       );
       return { loan:{...loan,repayments:[]}, transaction:txRows[0] };
     });
@@ -1192,8 +1197,9 @@ loanGivenRouter.patch("/:id", async (req,res,next)=>{
       term_months:   z.number().int().min(1).max(600).nullable().optional(),
       due_date:      z.string().max(20).nullable().optional(),
       note:          z.string().max(500).nullable().optional(),
+      loan_date:     z.string().max(20).optional(),
     }).parse(req.body);
-    const allowed=["borrower_name","borrower_phone","borrower_id_number","currency","remaining_kes","interest_rate","interest_type","term_months","due_date","note"];
+    const allowed=["borrower_name","borrower_phone","borrower_id_number","currency","remaining_kes","interest_rate","interest_type","term_months","due_date","note","loan_date"];
     const updates=Object.fromEntries(Object.entries(d).filter(([k,v])=>v!==undefined&&allowed.includes(k)));
     if(!Object.keys(updates).length) return res.status(400).json({error:"No valid fields"});
     // remaining_kes here is a direct bookkeeping correction — same rule as
@@ -1202,7 +1208,18 @@ loanGivenRouter.patch("/:id", async (req,res,next)=>{
     // itself (e.g. a repayment that happened before this feature existed).
     if ("remaining_kes" in updates) updates.is_settled = updates.remaining_kes <= 0;
     const sets=Object.keys(updates).map((k,i)=>`${k}=$${i+3}`);
-    const {rows}=await query(`UPDATE loans_given SET ${sets.join(",")} WHERE id=$1 AND user_id=$2 RETURNING *`,[req.params.id,req.dataOwnerId,...Object.values(updates)]);
+    const rows = await withTransaction(async (client) => {
+      const {rows}=await client.query(`UPDATE loans_given SET ${sets.join(",")} WHERE id=$1 AND user_id=$2 RETURNING *`,[req.params.id,req.dataOwnerId,...Object.values(updates)]);
+      // Keep the original disbursement transaction's date in step with a
+      // backdated loan_date, same reasoning as setting it at creation.
+      if ("loan_date" in updates) {
+        await client.query(
+          "UPDATE transactions SET tx_date=$1 WHERE loan_given_id=$2 AND loan_given_repayment_id IS NULL",
+          [updates.loan_date, req.params.id]
+        );
+      }
+      return rows;
+    });
     res.json({loan:rows[0]});
   } catch(e){if(e instanceof z.ZodError) return res.status(400).json({error:e.errors[0].message}); next(e);}
 });

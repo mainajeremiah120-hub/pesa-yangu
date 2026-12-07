@@ -3,6 +3,7 @@
  * Login / Register / Forgot password / Reset password screen
  */
 import { useState, useEffect } from "react";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { tokens, getTheme } from "../theme.js";
 import { authApi } from "../lib/api.js";
 
@@ -60,7 +61,7 @@ function PasswordField({ value, onChange, placeholder, C }) {
   );
 }
 
-export default function AuthPage({ onLogin, onRegister, initialMode="login", onBack, onResetFlowExit }) {
+export default function AuthPage({ onLogin, onPinLogin, onPasskeyLogin, onRegister, initialMode="login", onBack, onResetFlowExit }) {
   const [theme, setThemeState] = useState(getTheme);
   const C = tokens(theme);
 
@@ -87,12 +88,16 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
   const [name,     setName]     = useState("");
   const [email,    setEmail]    = useState("");
   const [password, setPassword] = useState("");
+  const [pin,      setPin]      = useState("");
+  const [loginMethod, setLoginMethod] = useState("password");
   const [confirm,  setConfirm]  = useState("");
   const [error,    setError]    = useState("");
   const [success,  setSuccess]  = useState("");
   const [loading,  setLoading]  = useState(false);
   const [showInviteField, setShowInviteField] = useState(false);
   const [inviteCode, setInviteCode] = useState("");
+  const [passkeySupported] = useState(() => typeof window !== "undefined"
+    && window.isSecureContext && "PublicKeyCredential" in window);
 
   const inp = {
     background:C.navyLight, border:`1px solid ${C.inputBorder}`,
@@ -101,14 +106,15 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
     marginBottom:12,
   };
 
-  const reset = (m) => { setMode(m); setError(""); setSuccess(""); setPassword(""); setConfirm(""); };
+  const reset = (m) => { setMode(m); setLoginMethod("password"); setError(""); setSuccess(""); setPassword(""); setPin(""); setConfirm(""); };
 
   const submit = async (e) => {
     e.preventDefault();
     setError(""); setSuccess(""); setLoading(true);
     try {
       if (mode === "login") {
-        await onLogin(email, password);
+        if (loginMethod === "pin") await onPinLogin(email, pin);
+        else await onLogin(email, password);
 
       } else if (mode === "register") {
         if (!name.trim()) { setError("Please enter your name."); return; }
@@ -139,6 +145,25 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
         setError("Check your internet connection and try again.");
       } else {
         setError(err.response.data?.error || "Something went wrong. Please try again.");
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const signInWithPasskey = async () => {
+    setError(""); setSuccess(""); setLoading(true);
+    try {
+      const { options } = await authApi.passkeyAuthenticationOptions();
+      const credential = await startAuthentication({ optionsJSON: options });
+      await onPasskeyLogin(options.challenge, credential);
+    } catch (err) {
+      if (err?.name === "NotAllowedError") {
+        setError("Passkey sign-in was cancelled or unavailable. Try again or use your password or PIN.");
+      } else if (!err?.response) {
+        setError("Check your internet connection and try again.");
+      } else {
+        setError(err.response.data?.error || "Passkey sign-in failed. Please try again.");
       }
     } finally {
       setLoading(false);
@@ -211,6 +236,19 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
           )}
 
           <form onSubmit={submit}>
+            {mode === "login" && (
+              <div style={{display:"flex",background:C.navyLight,borderRadius:10,padding:3,marginBottom:14}}>
+                {["password","pin"].map(method=>(
+                  <button key={method} type="button" onClick={()=>{setLoginMethod(method);setError("");}}
+                    style={{flex:1,padding:"8px 0",borderRadius:8,border:"none",cursor:"pointer",
+                      fontWeight:700,fontSize:12,background:loginMethod===method?C.navyMid:"transparent",
+                      color:loginMethod===method?C.textPrimary:C.textMuted}}>
+                    {method==="password"?"Password":"PIN"}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {mode === "register" && (
               <>
                 <input value={name} onChange={e=>setName(e.target.value)}
@@ -241,7 +279,16 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
                 onBlur={e=>e.target.style.borderColor=C.inputBorder}/>
             )}
 
-            {(mode === "login" || mode === "register") && (
+            {(mode === "login" && loginMethod === "pin") && (
+              <input type="password" inputMode="numeric" autoComplete="current-password"
+                value={pin} onChange={e=>setPin(e.target.value.replace(/\D/g,"").slice(0,6))}
+                placeholder="PIN (4-6 digits)" minLength={4} maxLength={6} pattern="\d{4,6}"
+                required style={inp}
+                onFocus={e=>e.target.style.borderColor=C.teal}
+                onBlur={e=>e.target.style.borderColor=C.inputBorder}/>
+            )}
+
+            {((mode === "login" && loginMethod === "password") || mode === "register") && (
               <PasswordField
                 value={password}
                 onChange={e => setPassword(e.target.value)}
@@ -285,6 +332,15 @@ export default function AuthPage({ onLogin, onRegister, initialMode="login", onB
               </button>
             )}
           </form>
+
+          {mode === "login" && passkeySupported && (
+            <button type="button" onClick={signInWithPasskey} disabled={loading}
+              style={{width:"100%",padding:12,marginTop:10,background:"transparent",
+                color:C.textPrimary,border:`1px solid ${C.inputBorder}`,borderRadius:12,
+                fontWeight:700,fontSize:13,cursor:loading?"not-allowed":"pointer",opacity:loading?0.65:1}}>
+              Sign in with fingerprint or passkey
+            </button>
+          )}
 
           {/* Footer links */}
           <div style={{ textAlign:"center", marginTop:16, fontSize:12 }}>

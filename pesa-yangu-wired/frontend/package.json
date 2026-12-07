@@ -8,6 +8,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@simplewebauthn/browser": "^13.3.0",
     "axios": "^1.7.2",
     "exceljs": "^4.4.0",
     "jspdf": "^4.2.1",

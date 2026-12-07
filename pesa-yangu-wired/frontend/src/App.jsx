@@ -13,6 +13,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback, createContext, useContext, lazy, Suspense } from "react";
 import AuthPage from "./pages/AuthPage.jsx";
 import LandingPage from "./pages/LandingPage.jsx";
+import { startRegistration } from "@simplewebauthn/browser";
 import { useAuth } from "./hooks/useAuth.js";
 import {
   walletsApi, txApi, catsApi, goalsApi, invsApi,
@@ -992,10 +993,60 @@ function SettingsTab({ user, C, theme, toggleTheme, baseCurrency, setBase, curre
   const [pin2,       setPin2]       = useState("");
   const [pinPassword,setPinPassword]= useState("");
   const [savingPin,  setSavingPin]  = useState(false);
+  const [passkeys, setPasskeys] = useState([]);
+  const [passkeyName, setPasskeyName] = useState("");
+  const [passkeyPassword, setPasskeyPassword] = useState("");
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeySupported] = useState(() => typeof window !== "undefined"
+    && window.isSecureContext && "PublicKeyCredential" in window);
   const [inviteData,   setInviteData]   = useState(null); // { code, expires_at } from the last invite call
   const [inviteLoading,setInviteLoading]= useState(false);
   const [joinCode,     setJoinCode]     = useState("");
   const [joinLoading,  setJoinLoading]  = useState(false);
+
+  useEffect(() => {
+    authApi.listPasskeys()
+      .then(({ passkeys: registered }) => setPasskeys(registered))
+      .catch((err) => showToast(err?.response?.data?.error || "Could not load passkeys", C.coral));
+  }, [showToast]);
+
+  const savePasskey = async () => {
+    if (!passkeyPassword) { showToast("Enter your account password to confirm", C.coral); return; }
+    setPasskeyBusy(true);
+    try {
+      const { options } = await authApi.passkeyRegistrationOptions(passkeyPassword);
+      const credential = await startRegistration({ optionsJSON: options });
+      await authApi.verifyPasskeyRegistration({
+        challenge: options.challenge,
+        credential,
+        device_name: passkeyName.trim() || undefined,
+      });
+      const { passkeys: registered } = await authApi.listPasskeys();
+      setPasskeys(registered);
+      setPasskeyPassword("");
+      setPasskeyName("");
+      showToast("Passkey added", C.teal);
+    } catch (err) {
+      const message = err?.name === "NotAllowedError"
+        ? "Passkey setup was cancelled or unavailable."
+        : err?.response?.data?.error || "Could not add passkey";
+      showToast(message, C.coral);
+    } finally { setPasskeyBusy(false); }
+  };
+
+  const removePasskey = async (credentialId) => {
+    if (!passkeyPassword) { showToast("Enter your account password to confirm", C.coral); return; }
+    setPasskeyBusy(true);
+    try {
+      await authApi.removePasskey(credentialId, passkeyPassword);
+      const { passkeys: registered } = await authApi.listPasskeys();
+      setPasskeys(registered);
+      setPasskeyPassword("");
+      showToast("Passkey removed", C.teal);
+    } catch (err) {
+      showToast(err?.response?.data?.error || "Could not remove passkey", C.coral);
+    } finally { setPasskeyBusy(false); }
+  };
 
   const generateInvite = async () => {
     setInviteLoading(true);
@@ -1201,15 +1252,15 @@ function SettingsTab({ user, C, theme, toggleTheme, baseCurrency, setBase, curre
         )}
       </Card>
 
-      {/* Security — PIN lock */}
+      {/* Security — PIN and passkey sign-in */}
       <Card>
         <div style={{fontWeight:700,fontSize:13,color:C.teal,marginBottom:4,textTransform:"uppercase",letterSpacing:"0.06em"}}>🔒 Security</div>
-        <div style={{fontSize:11,color:C.textMuted,marginBottom:14}}>Require a PIN to open the app on this device</div>
+        <div style={{fontSize:11,color:C.textMuted,marginBottom:14}}>Choose how you sign in. Password sign-in always remains available.</div>
         {!pinForm ? (
           <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
             <div>
-              <div style={{fontSize:13,fontWeight:600}}>App Lock</div>
-              <div style={{fontSize:11,color:C.textMuted}}>{user.has_pin?"PIN is set — required each time you open the app":"No PIN set"}</div>
+              <div style={{fontSize:13,fontWeight:600}}>PIN sign-in and app lock</div>
+              <div style={{fontSize:11,color:C.textMuted}}>{user.has_pin?"PIN sign-in is enabled; this PIN also unlocks the app":"Set a PIN to enable PIN sign-in and app lock"}</div>
             </div>
             <div style={{display:"flex",gap:8}}>
               <button onClick={()=>setPinForm(true)} style={{background:C.navyLight,border:"none",borderRadius:10,padding:"8px 16px",color:C.textPrimary,cursor:"pointer",fontWeight:600,fontSize:12}}>{user.has_pin?"Change PIN":"Set PIN"}</button>
@@ -1227,6 +1278,35 @@ function SettingsTab({ user, C, theme, toggleTheme, baseCurrency, setBase, curre
             </div>
           </div>
         )}
+        <div style={{borderTop:`1px solid ${C.navyLight}`,marginTop:16,paddingTop:16}}>
+          <div style={{fontSize:13,fontWeight:600,marginBottom:4}}>Fingerprint or device passkey</div>
+          <div style={{fontSize:11,color:C.textMuted,marginBottom:10}}>
+            {passkeySupported
+              ? "Use your device's fingerprint, face recognition, or screen lock to sign in."
+              : "Passkeys require a supported browser and a secure (HTTPS) connection."}
+          </div>
+          {passkeys.map((passkey)=>(
+            <div key={passkey.credential_id} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.navyLight}`}}>
+              <div>
+                <div style={{fontSize:12,fontWeight:600}}>{passkey.device_name}</div>
+                <div style={{fontSize:10,color:C.textMuted}}>Added {new Date(passkey.created_at).toLocaleDateString()}</div>
+              </div>
+              <button onClick={()=>removePasskey(passkey.credential_id)} disabled={passkeyBusy}
+                style={{background:"none",border:`1px solid ${C.coral}55`,borderRadius:8,padding:"6px 10px",color:C.coral,cursor:"pointer",fontSize:11}}>Remove</button>
+            </div>
+          ))}
+          {passkeySupported && (
+            <div style={{marginTop:12}}>
+              <input value={passkeyName} onChange={e=>setPasskeyName(e.target.value)}
+                placeholder="Device name (optional)" maxLength={64}
+                style={{background:C.navyLight,border:`1px solid ${C.inputBorder}`,borderRadius:9,padding:"10px 12px",color:C.textPrimary,width:"100%",fontSize:12,outline:"none",boxSizing:"border-box",marginBottom:8}}/>
+              <Field label="Account password to add or remove a passkey" type="password" value={passkeyPassword} onChange={setPasskeyPassword} placeholder="Confirm it's you"/>
+              <Btn onClick={savePasskey} disabled={passkeyBusy} style={{width:"100%",padding:11,fontSize:12}}>
+                {passkeyBusy?"Please wait…":"Add a passkey"}
+              </Btn>
+            </div>
+          )}
+        </div>
       </Card>
 
       {/* Notifications */}
@@ -1368,7 +1448,7 @@ function nextBudgetMonth(y,m){ return m===12?[y+1,1]:[y,m+1]; }
 // MAIN APP
 // ─────────────────────────────────────────────────────────────────────────────
 export default function App() {
-  const { user, plan, loading: authLoading, login, register, logout, updateUser } = useAuth();
+  const { user, plan, loading: authLoading, login, loginPin, loginPasskey, register, logout, updateUser } = useAuth();
   const limits = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
 
   // ── Theme
@@ -1404,6 +1484,16 @@ export default function App() {
   const [pinEntry,     setPinEntry]     = useState("");
   const [pinError,     setPinError]     = useState("");
   const [pinVerifying, setPinVerifying] = useState(false);
+  useEffect(() => {
+    const unlock = () => setPinUnlocked(true);
+    const lock = () => setPinUnlocked(false);
+    window.addEventListener("py:unlock", unlock);
+    window.addEventListener("py:lock", lock);
+    return () => {
+      window.removeEventListener("py:unlock", unlock);
+      window.removeEventListener("py:lock", lock);
+    };
+  }, []);
   const verifyPin = async () => {
     if (!pinEntry) return;
     setPinVerifying(true); setPinError("");
@@ -4154,6 +4244,8 @@ export default function App() {
   if (passwordResetFlow)
     return <AuthPage
       onLogin={login}
+      onPinLogin={loginPin}
+      onPasskeyLogin={loginPasskey}
       onRegister={register}
       onResetFlowExit={() => {
         setPasswordResetFlow(false);
@@ -4169,7 +4261,7 @@ export default function App() {
       onSignIn={()=>{setAuthMode("login");setShowAuth(true);}}
     />
   );
-  if (!user)       return <AuthPage onLogin={login} onRegister={register} initialMode={authMode} onBack={()=>setShowAuth(false)}/>;
+  if (!user)       return <AuthPage onLogin={login} onPinLogin={loginPin} onPasskeyLogin={loginPasskey} onRegister={register} initialMode={authMode} onBack={()=>setShowAuth(false)}/>;
   // PIN lock — gates everyone (including admins) below this point. Wrapped in
   // ThemeCtx.Provider because Field/Btn read the theme via useC()/context,
   // same lesson as the admin-dashboard crash fixed earlier today.

@@ -50,6 +50,8 @@ git push -u origin main
    (ones marked `sync: false` in render.yaml):
    - `ANTHROPIC_API_KEY` = your key from console.anthropic.com
    - `CORS_ORIGINS` = `https://pesa-yangu.vercel.app,https://pesayangu.app`
+   - `PASSKEY_RP_ID` = `pesayangu.app`
+   - `PASSKEY_ORIGINS` = `https://pesayangu.app,https://www.pesayangu.app`
 
 5. Trigger a deploy. Migrations run automatically.
 
@@ -79,6 +81,11 @@ git push -u origin main
 6. Click **Deploy**
 
 Your app is live at: `https://pesa-yangu.vercel.app`
+
+Passkey sign-in is tied to the canonical custom domain. Open the app at
+`https://pesayangu.app` (or `https://www.pesayangu.app`) to enroll and use
+fingerprint or device passkeys; the separate Vercel preview/default domain
+does not share those passkeys.
 
 ---
 

@@ -5,11 +5,18 @@ const jwt          = require("jsonwebtoken");
 const crypto       = require("crypto");
 const nodemailer   = require("nodemailer");
 const { z }        = require("zod");
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} = require("@simplewebauthn/server");
 const { query, withTransaction } = require("../models/db");
 const { requireAuth } = require("../middleware/auth");
 const { seed }     = require("../services/defaultCategories");
 const { acceptInvite } = require("./household");
 const logger       = require("../services/logger");
+const { getPasskeyConfig } = require("../lib/passkeys");
 
 const mailer = nodemailer.createTransport({
   host:   process.env.SMTP_HOST,
@@ -74,6 +81,45 @@ const router = express.Router();
 const signAccess  = (id) => jwt.sign({ sub:id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_ACCESS_EXPIRES  || "15m" });
 const signRefresh = (id) => jwt.sign({ sub:id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_REFRESH_EXPIRES || "30d" });
 const hashTok     = (t)  => crypto.createHash("sha256").update(t).digest("hex");
+const dummyPinHash = bcrypt.hashSync("000000", 12);
+
+async function createSession(userId) {
+  const { rows } = await query(
+    `SELECT id,email,full_name,plan,role,budget_mode,household_id,
+            (pin_hash IS NOT NULL) AS has_pin
+     FROM users WHERE id=$1`,
+    [userId]
+  );
+  const user = rows[0];
+  const accessToken = signAccess(userId);
+  const refreshToken = signRefresh(userId);
+  await query(
+    `INSERT INTO refresh_tokens (user_id,token_hash,expires_at)
+     VALUES ($1,$2, NOW() + INTERVAL '30 days')`,
+    [userId, hashTok(refreshToken)]
+  );
+  return { user, accessToken, refreshToken };
+}
+
+async function saveChallenge(challenge, userId, purpose) {
+  await query("DELETE FROM passkey_challenges WHERE expires_at < NOW()", []);
+  await query(
+    `INSERT INTO passkey_challenges (challenge,user_id,purpose,expires_at)
+     VALUES ($1,$2,$3,NOW() + INTERVAL '5 minutes')`,
+    [challenge, userId, purpose]
+  );
+}
+
+async function consumeChallenge(challenge, userId, purpose) {
+  const { rows } = await query(
+    `DELETE FROM passkey_challenges
+     WHERE challenge=$1 AND user_id IS NOT DISTINCT FROM $2
+       AND purpose=$3 AND expires_at > NOW()
+     RETURNING challenge`,
+    [challenge, userId, purpose]
+  );
+  return rows.length > 0;
+}
 
 // POST /auth/register
 router.post("/register", async (req, res, next) => {
@@ -163,6 +209,221 @@ router.post("/login", async (req, res, next) => {
 
     const { password_hash: _, ...safe } = user;
     res.json({ user: safe, accessToken, refreshToken });
+  } catch (err) {
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
+    next(err);
+  }
+});
+
+// POST /auth/login-pin — PIN is an alternate account sign-in credential.
+router.post("/login-pin", async (req, res, next) => {
+  try {
+    const { email, pin } = z.object({
+      email: z.string().email().max(254),
+      pin: z.string().regex(/^\d{4,6}$/, "PIN must be 4-6 digits"),
+    }).parse(req.body);
+    const { rows } = await query(
+      `SELECT id,pin_hash FROM users WHERE email=$1`,
+      [email.toLowerCase()]
+    );
+    const user = rows[0];
+    const pinMatches = await bcrypt.compare(pin, user?.pin_hash || dummyPinHash);
+    if (!user?.pin_hash || !pinMatches)
+      return res.status(401).json({ error: "Invalid email or PIN." });
+    res.json(await createSession(user.id));
+  } catch (err) {
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
+    next(err);
+  }
+});
+
+// GET /auth/passkeys — list this account's registered authenticators.
+router.get("/passkeys", requireAuth, async (req, res, next) => {
+  try {
+    const { rows } = await query(
+      `SELECT credential_id,device_name,created_at,last_used_at
+       FROM passkey_credentials WHERE user_id=$1 ORDER BY created_at`,
+      [req.user.id]
+    );
+    res.json({ passkeys: rows });
+  } catch (err) { next(err); }
+});
+
+// POST /auth/passkeys/registration-options — password confirmation is required
+// before adding a new sign-in method to the account.
+router.post("/passkeys/registration-options", requireAuth, async (req, res, next) => {
+  try {
+    const { current_password } = z.object({ current_password: z.string().min(1) }).parse(req.body);
+    const { rows: userRows } = await query("SELECT password_hash,email,full_name FROM users WHERE id=$1", [req.user.id]);
+    if (!userRows.length || !(await bcrypt.compare(current_password, userRows[0].password_hash)))
+      return res.status(401).json({ error: "Incorrect password" });
+
+    const { rpID } = getPasskeyConfig();
+    const { rows: existing } = await query(
+      "SELECT credential_id,transports FROM passkey_credentials WHERE user_id=$1",
+      [req.user.id]
+    );
+    const options = await generateRegistrationOptions({
+      rpName: "Pesa Yangu",
+      rpID,
+      userID: Buffer.from(req.user.id),
+      userName: userRows[0].email,
+      userDisplayName: userRows[0].full_name,
+      attestationType: "none",
+      authenticatorSelection: {
+        authenticatorAttachment: "platform",
+        residentKey: "required",
+        userVerification: "required",
+      },
+      excludeCredentials: existing.map((credential) => ({
+        id: credential.credential_id,
+        transports: credential.transports,
+      })),
+    });
+    await saveChallenge(options.challenge, req.user.id, "registration");
+    res.json({ options });
+  } catch (err) {
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
+    next(err);
+  }
+});
+
+// POST /auth/passkeys/verify-registration
+router.post("/passkeys/verify-registration", requireAuth, async (req, res, next) => {
+  try {
+    const { challenge, credential, device_name } = z.object({
+      challenge: z.string().min(1),
+      credential: z.record(z.unknown()),
+      device_name: z.string().trim().min(1).max(64).optional(),
+    }).parse(req.body);
+    if (!await consumeChallenge(challenge, req.user.id, "registration"))
+      return res.status(400).json({ error: "Passkey setup expired. Please try again." });
+
+    const { origins, rpID } = getPasskeyConfig();
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: credential,
+        expectedChallenge: challenge,
+        expectedOrigin: origins,
+        expectedRPID: rpID,
+        requireUserVerification: true,
+      });
+    } catch (err) {
+      logger.warn({ msg: "Passkey registration verification failed", userId: req.user.id, error: err.message });
+      return res.status(400).json({ error: "Passkey verification failed. Please try again." });
+    }
+    if (!verification.verified || !verification.registrationInfo)
+      return res.status(400).json({ error: "Passkey verification failed. Please try again." });
+
+    const { credential: registered } = verification.registrationInfo;
+    try {
+      await query(
+        `INSERT INTO passkey_credentials (credential_id,user_id,public_key,counter,transports,device_name)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [
+          registered.id,
+          req.user.id,
+          Buffer.from(registered.publicKey).toString("base64url"),
+          registered.counter,
+          registered.transports || [],
+          device_name || "This device",
+        ]
+      );
+    } catch (err) {
+      if (err.code === "23505") return res.status(409).json({ error: "This passkey is already registered." });
+      throw err;
+    }
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
+    next(err);
+  }
+});
+
+// POST /auth/passkeys/authentication-options
+router.post("/passkeys/authentication-options", async (_req, res, next) => {
+  try {
+    const { rpID } = getPasskeyConfig();
+    const options = await generateAuthenticationOptions({
+      rpID,
+      userVerification: "required",
+    });
+    await saveChallenge(options.challenge, null, "authentication");
+    res.json({ options });
+  } catch (err) { next(err); }
+});
+
+// POST /auth/passkeys/verify-authentication
+router.post("/passkeys/verify-authentication", async (req, res, next) => {
+  try {
+    const { challenge, credential } = z.object({
+      challenge: z.string().min(1),
+      credential: z.record(z.unknown()),
+    }).parse(req.body);
+    if (!await consumeChallenge(challenge, null, "authentication"))
+      return res.status(400).json({ error: "Passkey sign-in expired. Please try again." });
+
+    const credentialId = credential.id;
+    if (typeof credentialId !== "string")
+      return res.status(401).json({ error: "Passkey sign-in failed." });
+    const { rows } = await query(
+      `SELECT c.credential_id,c.public_key,c.counter,c.transports,u.id
+       FROM passkey_credentials c JOIN users u ON u.id=c.user_id
+       WHERE c.credential_id=$1`,
+      [credentialId]
+    );
+    const stored = rows[0];
+    if (!stored) return res.status(401).json({ error: "Passkey sign-in failed." });
+
+    const { origins, rpID } = getPasskeyConfig();
+    let verification;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response: credential,
+        expectedChallenge: challenge,
+        expectedOrigin: origins,
+        expectedRPID: rpID,
+        credential: {
+          id: stored.credential_id,
+          publicKey: new Uint8Array(Buffer.from(stored.public_key, "base64url")),
+          counter: Number(stored.counter),
+          transports: stored.transports,
+        },
+        requireUserVerification: true,
+      });
+    } catch (err) {
+      logger.warn({ msg: "Passkey authentication verification failed", error: err.message });
+      return res.status(401).json({ error: "Passkey sign-in failed." });
+    }
+    if (!verification.verified)
+      return res.status(401).json({ error: "Passkey sign-in failed." });
+
+    await query(
+      "UPDATE passkey_credentials SET counter=$1,last_used_at=NOW() WHERE credential_id=$2",
+      [verification.authenticationInfo.newCounter, stored.credential_id]
+    );
+    res.json(await createSession(stored.id));
+  } catch (err) {
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
+    next(err);
+  }
+});
+
+// DELETE /auth/passkeys/:credentialId — a passkey can only be removed by its owner.
+router.delete("/passkeys/:credentialId", requireAuth, async (req, res, next) => {
+  try {
+    const { credentialId } = z.object({ credentialId: z.string().min(1).max(1024) }).parse(req.params);
+    const { current_password } = z.object({ current_password: z.string().min(1) }).parse(req.body);
+    const { rows: userRows } = await query("SELECT password_hash FROM users WHERE id=$1", [req.user.id]);
+    if (!userRows.length || !(await bcrypt.compare(current_password, userRows[0].password_hash)))
+      return res.status(401).json({ error: "Incorrect password" });
+    const { rowCount } = await query(
+      "DELETE FROM passkey_credentials WHERE credential_id=$1 AND user_id=$2",
+      [credentialId, req.user.id]
+    );
+    if (!rowCount) return res.status(404).json({ error: "Passkey not found." });
+    res.json({ ok: true });
   } catch (err) {
     if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0].message });
     next(err);

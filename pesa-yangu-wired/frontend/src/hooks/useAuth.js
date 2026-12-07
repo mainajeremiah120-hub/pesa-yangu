@@ -25,14 +25,40 @@ export function useAuth() {
 
   // Listen for the 401-logout signal from the axios interceptor
   useEffect(() => {
-    const handler = () => setUser(null);
+    const handler = () => {
+      sessionStorage.removeItem("py_unlocked");
+      window.dispatchEvent(new Event("py:lock"));
+      setUser(null);
+    };
     window.addEventListener("py:logout", handler);
     return () => window.removeEventListener("py:logout", handler);
   }, []);
 
   const login = useCallback(async (email, password) => {
     const data = await authApi.login({ email, password });
+    sessionStorage.removeItem("py_unlocked");
+    window.dispatchEvent(new Event("py:lock"));
     localStorage.setItem("py_access_token",  data.accessToken);
+    localStorage.setItem("py_refresh_token", data.refreshToken);
+    setUser(data.user);
+    return data.user;
+  }, []);
+
+  const loginPin = useCallback(async (email, pin) => {
+    const data = await authApi.loginPin({ email, pin });
+    sessionStorage.setItem("py_unlocked", "1");
+    window.dispatchEvent(new Event("py:unlock"));
+    localStorage.setItem("py_access_token", data.accessToken);
+    localStorage.setItem("py_refresh_token", data.refreshToken);
+    setUser(data.user);
+    return data.user;
+  }, []);
+
+  const loginPasskey = useCallback(async (challenge, credential) => {
+    const data = await authApi.loginPasskey({ challenge, credential });
+    sessionStorage.setItem("py_unlocked", "1");
+    window.dispatchEvent(new Event("py:unlock"));
+    localStorage.setItem("py_access_token", data.accessToken);
     localStorage.setItem("py_refresh_token", data.refreshToken);
     setUser(data.user);
     return data.user;
@@ -40,6 +66,8 @@ export function useAuth() {
 
   const register = useCallback(async (email, password, full_name, invite_code) => {
     const data = await authApi.register({ email, password, full_name, invite_code: invite_code || undefined });
+    sessionStorage.removeItem("py_unlocked");
+    window.dispatchEvent(new Event("py:lock"));
     localStorage.setItem("py_access_token",  data.accessToken);
     localStorage.setItem("py_refresh_token", data.refreshToken);
     setUser(data.user);
@@ -48,6 +76,8 @@ export function useAuth() {
 
   const logout = useCallback(async () => {
     await authApi.logout();
+    sessionStorage.removeItem("py_unlocked");
+    window.dispatchEvent(new Event("py:lock"));
     setUser(null);
   }, []);
 
@@ -60,6 +90,8 @@ export function useAuth() {
     plan:    user?.plan || "free",
     loading,
     login,
+    loginPin,
+    loginPasskey,
     register,
     logout,
     updateUser,

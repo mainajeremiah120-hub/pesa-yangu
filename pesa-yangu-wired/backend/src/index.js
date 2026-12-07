@@ -171,7 +171,10 @@ const v1 = express.Router();
 
 // Auth routes with stricter per-endpoint limiters
 v1.use("/auth/login",           authLimiter);
+v1.use("/auth/login-pin",       pinLimiter);
 v1.use("/auth/register",        authLimiter);
+v1.use("/auth/passkeys/authentication-options", authLimiter);
+v1.use("/auth/passkeys/verify-authentication", authLimiter);
 v1.use("/auth/forgot-password", forgotPasswordLimiter);
 v1.use("/auth/verify-pin",      pinLimiter);
 v1.use("/auth",        authRoutes);
